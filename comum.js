@@ -1,0 +1,107 @@
+/* Funções comuns – app das viaturas e Central (OS 135/2026) */
+window.GMI = (function () {
+  const $ = s => document.querySelector(s);
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const hhmm = t => t ? new Date(t).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "--:--";
+  const hoje = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const rad = x => x * Math.PI / 180;
+  function dist(a, b, c, d) { const x = rad(d - b) * Math.cos(rad((a + c) / 2)), y = rad(c - a); return 6371000 * Math.hypot(x, y); }
+  function centroid(setor) { const p = (window.GMI_SET[setor] || { pos: [] }).pos; if (!p.length) return [-26.9078, -48.6619]; return [p.reduce((a, x) => a + x[2], 0) / p.length, p.reduce((a, x) => a + x[3], 0) / p.length]; }
+  function quad(setor, lat, lon) { const [c0, c1] = centroid(setor); const dy = lat - c0, dx = (lon - c1) * Math.cos(rad(c0)); return Math.abs(dy) >= Math.abs(dx) ? (dy > 0 ? "Norte" : "Sul") : (dx > 0 ? "Leste" : "Oeste"); }
+  function cobertura(setor, track, pos) {
+    const Q = { Norte: { m: 0, t: 0, f: 0 }, Sul: { m: 0, t: 0, f: 0 }, Leste: { m: 0, t: 0, f: 0 }, Oeste: { m: 0, t: 0, f: 0 } };
+    let km = 0;
+    for (let i = 1; i < track.length; i++) { const a = track[i - 1], b = track[i], d = dist(a[0], a[1], b[0], b[1]); if (d < 600) { Q[quad(setor, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2)].m += d; km += d; } }
+    for (const [c, , la, lo] of (window.GMI_SET[setor] || { pos: [] }).pos) { const q = Q[quad(setor, la, lo)]; q.t++; if ((pos[c] || {}).status === "realizado") q.f++; }
+    return { Q, km: km / 1000 };
+  }
+  function configOk() { const c = window.GMI_FIREBASE || {}; return c.apiKey && c.apiKey !== "COLE_AQUI" && c.projectId && c.projectId !== "COLE_AQUI"; }
+  function iniciarFirebase() {
+    if (!configOk()) return null;
+    if (!firebase.apps.length) firebase.initializeApp(window.GMI_FIREBASE);
+    const db = firebase.firestore();
+    try { db.enablePersistence({ synchronizeTabs: true }).catch(() => { }); } catch (e) { }
+    return { auth: firebase.auth(), db, ts: () => Date.now() };
+  }
+  function erroAuth(e) {
+    const m = {
+      "auth/invalid-email": "E-mail inválido.", "auth/user-not-found": "Usuário não encontrado.", "auth/wrong-password": "Senha incorreta.",
+      "auth/invalid-credential": "E-mail ou senha incorretos.", "auth/invalid-login-credentials": "E-mail ou senha incorretos.",
+      "auth/email-already-in-use": "Este e-mail já está cadastrado.", "auth/weak-password": "A senha deve ter pelo menos 6 caracteres.",
+      "auth/too-many-requests": "Muitas tentativas. Aguarde alguns minutos.", "auth/network-request-failed": "Sem conexão com a internet."
+    };
+    return m[e && e.code] || ("Erro: " + (e && (e.code || e.message) || "desconhecido"));
+  }
+  const FREQ = { unico: "1 PO no período", hora: "1 PO por hora", fixo: "PO fixo (permanência no local)" };
+  function minutos(hm) { const [h, m] = String(hm || "0:0").split(":").map(Number); return h * 60 + m; }
+  function esperado(m) { if (m.freq !== "hora") return 1; let d = minutos(m.fim) - minutos(m.ini); if (d <= 0) d += 1440; return Math.max(1, Math.ceil(d / 60)); }
+  function ontem() { const d = new Date(); d.setDate(d.getDate() - 1); return hoje(d); }
+  function dataBR(iso) { const [y, m, d] = String(iso).split("-"); return `${d}/${m}/${y}`; }
+  if (window.GMI_SET && !window.GMI_SET.livre) window.GMI_SET.livre = { nome: "Serviço geral / missões do dia", pos: [], comp: [] };
+  const BOL = [
+    ["avisos", "Avisos do Comando"], ["missoes", "Missões especiais"], ["eventos", "Eventos fora do município"],
+    ["cursosop", "Cursos operacionais"], ["cursos", "Outros cursos e capacitações"], ["alteracoes", "Alterações (férias, afastamentos, transferências, escala)"], ["outros", "Outras informações"]];
+  // Status operacional das guarnições: código -> [descrição, cor, limite em minutos para alerta (0 = sem limite)]
+  const JST = { J1: ["Disponível", "#1fa463", 0], J2: ["Missão específica", "#3b82f6", 0], J4: ["Alimentação", "#f97316", 60],
+    J5: ["Abastecimento", "#eab308", 30], J6: ["Lavação", "#06b6d4", 60], J8: ["Necessidades fisiológicas", "#a855f7", 20], J12: ["Descanso", "#84cc16", 0], NB: ["Na base (sem motivo informado)", "#64748b", 0] };
+  /* ---------- Hierarquia: perfis, níveis e permissões (ver HIERARQUIA.md) ----------
+     Nível 1 é o mais alto. Quem gerencia cadastros só mexe em quem está abaixo dele. */
+  const NIVEL = { comando: 1, central: 1, coordenacao: 2, diretoria: 3, supervisao: 4, nic: 4, guarnicao: 5 };
+  const ROTULO = { comando: "Adm", central: "Central", coordenacao: "Coordenação", diretoria: "Diretoria", supervisao: "Supervisão", nic: "NIC", /* Núcleo de Inteligência e Contrainteligência */ guarnicao: "Guarnição", pendente: "Pendente", inativo: "Inativo" };
+  const PERFIS = ["comando", "central", "coordenacao", "diretoria", "supervisao", "nic", "guarnicao", "pendente", "inativo"];
+  /* nível máximo (número) que pode usar cada função */
+  const PERM = {
+    app: 5,            // app da viatura, escala, instruções, normas públicas
+    central: 4,        // entrar na Central de Operações (planejamento, guarnições, boletim, POs)
+    docsRestritos: 4,  // ver documentos "somente supervisão / central"
+    ordens: 4,         // cadastrar ordens de serviço
+    escala: 4,         // publicar a escala
+    instrucaoCfg: 4,   // configurar instruções
+    cadastros: 3,      // definir perfis: só Diretoria, Coordenação e Adm/Central (cada um só gerencia quem está abaixo); a Supervisão só aprova pendentes (podeAprovar)
+    instrutores: 3,    // definir grupos de instrução e instrutores
+    estatisticas: 3,   // aba Estatísticas
+    guardasLista: 4,   // aba Guardas: nome, matrícula, telefone funcional e tipo sanguíneo (GUARDAS.md)
+    guardasFicha: 3,   // ficha completa dos guardas (dados pessoais)
+    guardasImportar: 2,// importar a lista de guardas
+    cargos: 3,         // definir o cargo de cada GM (Adm, Central, Coordenação, Diretoria)
+    afastamentos: 3,   // registrar férias, licenças e exoneração (a Supervisão também registra licença médica: podeAfastar)
+    composicaoVer: 4,  // ver a composição da escala (equipes, duplas e trios)
+    guarnicaoFixa: 3   // marcar ou desmarcar uma guarnição como inseparável
+  };
+  const nivel = r => NIVEL[r] || 99;
+  const pode = (u, acao) => !!u && nivel(u.role || u) <= (PERM[acao] || 0);
+  const rotulo = r => ROTULO[r] || r || "—";
+  /* quem registra cada tipo de afastamento: níveis 1 a 3 todos; a Supervisão só a licença médica (atestado) */
+  const podeAfastar = (u, tipo) => pode(u, "afastamentos") || (!!u && u.role === "supervisao" && tipo === "licenca_medica");
+    /* quem monta a composição da escala e as guarnições do dia pelo plantão: níveis 1 a 3 e a Supervisão (não o NIC) */
+  const podeCompor = u => pode(u, "afastamentos") || (!!u && u.role === "supervisao");
+  /* a Supervisão continua aprovando cadastros: só pendentes, como Guarnição (ou recusa, como Inativo) */
+  const supAprova = u => !!u && u.role === "supervisao";
+  const podeAprovar = u => pode(u, "cadastros") || supAprova(u);
+    /* "eu" pode alterar o perfil de "alvo"? */
+  function podeGerir(eu, alvo) {
+    if (!eu || !alvo || eu.uid === alvo.uid) return false;
+    if (!pode(eu, "cadastros")) return supAprova(eu) && alvo.role === "pendente";
+    if (alvo.role === "comando") return eu.role === "comando";
+    if (alvo.role === "pendente" || alvo.role === "inativo" || !NIVEL[alvo.role]) return true;
+    return nivel(eu.role) === 1 || nivel(alvo.role) > nivel(eu.role);
+  }
+  /* perfis que "eu" pode dar a alguém */
+  function perfisAtribuiveis(eu) {
+    if (!pode(eu, "cadastros")) return supAprova(eu) ? ["guarnicao", "inativo"] : [];
+    return PERFIS.filter(r => r !== "pendente" && (r === "inativo" || (r === "comando" ? eu.role === "comando" : (nivel(eu.role) === 1 || nivel(r) > nivel(eu.role)))));
+  }
+  /* lê o perfil do usuário com novas tentativas. Falha de leitura (rede, cache entre abas) NÃO é falta de permissão:
+     quem chama não deve sair da conta nesse caso, só tentar de novo. */
+  async function lerPerfil(db, uid) {
+    let ult = null;
+    for (let i = 0; i < 3; i++) {
+      try { const d = await db.collection("users").doc(uid).get(); return { ok: true, perfil: d.exists ? { uid, ...d.data() } : null }; }
+      catch (e) { ult = e; await new Promise(r => setTimeout(r, 800 * (i + 1))); }
+    }
+    return { ok: false, erro: ult };
+  }
+  function marcaLoginDia() { try { localStorage.setItem("gmi_login_dia", hoje()); } catch (_) { } }   // vale para o app e para a Central (mesmo aparelho)
+  return { lerPerfil, marcaLoginDia, JST, BOL, FREQ, minutos, esperado, ontem, dataBR, $, esc, hhmm, hoje, dist, quad, cobertura, configOk, iniciarFirebase, erroAuth,
+    NIVEL, ROTULO, PERFIS, PERM, nivel, pode, rotulo, podeGerir, perfisAtribuiveis, podeAfastar, podeCompor, podeAprovar };
+})();

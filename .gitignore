@@ -1,0 +1,9 @@
+node_modules/
+.DS_Store
+*.log
+# nunca commitar dados reais
+*.csv
+*.xlsx
+dados-reais*.js
+escala*.json
+guardas*.json
